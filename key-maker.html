@@ -1,0 +1,216 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SeliBot Key Maker</title>
+<!--
+  SeliBot Key Maker - Selorm Ahiabor - MIT License
+  Runs 100% in your browser (WebCrypto). Nothing is uploaded.
+  It takes the private app (private/app.html), encrypts it with a random AES-256 key (the "content key"),
+  then gives every person their own access key. Each access key unlocks a copy of the content key
+  (PBKDF2-SHA256, 310,000 rounds -> AES-256-GCM). Remove a person = make new keys without them.
+-->
+<style>
+  body { margin: 0; font: 15px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; background: #f3f6f8; color: #16202a; }
+  main { max-width: 760px; margin: 0 auto; padding: 24px 16px 60px; }
+  .card { background: #fff; border: 1px solid #e2e7ec; border-radius: 12px; padding: 18px; margin-bottom: 14px; }
+  h1 { font-size: 22px; margin: 0 0 4px; } h2 { font-size: 16px; margin: 0 0 8px; }
+  label { display: block; font-size: 13px; color: #5d6b78; margin: 10px 0 4px; }
+  input, textarea, select { width: 100%; box-sizing: border-box; padding: 9px 11px; border: 1px solid #cdd6de; border-radius: 9px; font: inherit; }
+  textarea { min-height: 110px; }
+  .btn { border: 0; background: #1d5fd1; color: #fff; padding: 10px 16px; border-radius: 9px; font: inherit; cursor: pointer; }
+  .btn:disabled { opacity: .5; cursor: wait; }
+  .muted { color: #5d6b78; font-size: 13px; }
+  .warn { background: #fdf3df; color: #7a4d05; border-radius: 9px; padding: 10px 12px; font-size: 14px; }
+  .ok { background: #e6f5ee; border-radius: 9px; padding: 12px; }
+  pre { background: #16202a; color: #e9eef3; padding: 12px; border-radius: 9px; overflow-x: auto; font-size: 14px; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+</style>
+</head>
+<body>
+<main>
+  <h1>🔑 SeliBot Key Maker</h1>
+  <p class="muted">Makes a <b>locked</b> SeliBot that only your people can open, and one personal key for each person.
+     Everything happens on this computer. Nothing is uploaded.</p>
+
+  <div class="card">
+    <h2>1. Your company</h2>
+    <label for="company">Company name (shown on the lock screen)</label><input id="company" value="Selorm IT Services">
+    <label for="techName">Technician name (for "send my problem")</label><input id="techName" value="Selorm IT Services">
+    <label for="techPhone">Technician WhatsApp number</label><input id="techPhone" placeholder="024 123 4567">
+  </div>
+
+  <div class="card">
+    <h2>2. Who can use it?</h2>
+    <label for="people">One name per line. Each person gets their own key. For <b>owner-only</b> access, keep just your own name.</label>
+    <textarea id="people">Selorm (owner)</textarea>
+    <label for="pass">🧠 Secret passphrase (strongly recommended). You must type it <b>every time</b>, together with your key. It is never saved anywhere, so pick something only you know, at least 12 characters (e.g. 4 random words).</label>
+    <input id="pass" type="password" autocomplete="new-password" placeholder="e.g. mango river tractor 1987 blue">
+    <label for="pass2">Type the passphrase again</label><input id="pass2" type="password" autocomplete="new-password">
+    <label for="autolock">Auto-lock after this many minutes without use</label><input id="autolock" type="number" min="1" value="15">
+  </div>
+
+  <div class="card">
+    <h2>3. Company AI (optional)</h2>
+    <p class="muted">Paste your Claude API key to give your whole team AI mode. It is stored <b>inside the encryption</b>, so only people with a key can use it.
+      Anyone with a key can use your AI credit, so set a monthly spend limit in the Claude Console, and make a new API key if someone leaves.</p>
+    <label for="apiKey">Claude API key (leave empty for free mode only)</label><input id="apiKey" type="password" autocomplete="off" placeholder="sk-ant-…">
+    <label for="model">Model</label>
+    <select id="model"><option value="claude-haiku-5-5">Claude Haiku 5.5 (fastest, cheapest)</option><option value="claude-sonnet-5-5" selected>Claude Sonnet 5.5 (balanced)</option><option value="claude-opus-5-5">Claude Opus 5.5 (smartest)</option></select>
+    <label style="display:flex;gap:6px;align-items:center;color:#16202a"><input type="checkbox" id="webSearch" style="width:auto"> Allow internet search (extra cost per search)</label>
+  </div>
+
+  <div class="card">
+    <h2>4. Make it</h2>
+    <label for="appFile">Choose the private app file: <b>private\app.html</b></label><input type="file" id="appFile" accept=".html,text/html">
+    <p class="row" style="margin-top:14px"><button class="btn" id="go">🔒 Make locked SeliBot + keys</button></p>
+    <div id="out"></div>
+  </div>
+
+  <div class="warn">⚠️ <b>Keep the keys file private.</b> Send each person only their own key, by WhatsApp or in person. Never upload <code>selibot-keys.txt</code> or the <code>private</code> folder to GitHub.</div>
+</main>
+
+<script>
+(() => {
+"use strict";
+const $ = s => document.querySelector(s);
+const enc = new TextEncoder();
+const b64 = buf => btoa(String.fromCharCode(...new Uint8Array(buf)));
+const ITER = 1000000;                                      // 1 million PBKDF2 rounds: every single guess is slow
+const ALPHA = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";     // no 0/O or 1/I, so keys are easy to read out loud
+
+function randomGroup(n) {
+  const bytes = crypto.getRandomValues(new Uint8Array(n));
+  return [...bytes].map(b => ALPHA[b % 32]).join("");     // 256 % 32 = 0, so every letter is equally likely
+}
+async function kekFrom(key, salt) {
+  const base = await crypto.subtle.importKey("raw", enc.encode(key), "PBKDF2", false, ["deriveKey"]);
+  return crypto.subtle.deriveKey({ name: "PBKDF2", hash: "SHA-256", salt, iterations: ITER }, base, { name: "AES-GCM", length: 256 }, false, ["encrypt"]);
+}
+function download(name, text, type) {
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([text], { type })); a.download = name;
+  document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
+}
+const escHTML = v => String(v).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+$("#go").addEventListener("click", async () => {
+  const out = $("#out"), btn = $("#go");
+  const file = $("#appFile").files[0];
+  const people = $("#people").value.split("\n").map(s => s.trim()).filter(Boolean);
+  if (!file) { out.innerHTML = '<p class="warn">Choose the file <b>private\\app.html</b> first.</p>'; return; }
+  if (!people.length) { out.innerHTML = '<p class="warn">Add at least one name.</p>'; return; }
+  const pass = $("#pass").value, pass2 = $("#pass2").value;
+  if (pass !== pass2) { out.innerHTML = '<p class="warn">The two passphrases are not the same.</p>'; return; }
+  if (pass && pass.length < 12) { out.innerHTML = '<p class="warn">Use a passphrase of at least 12 characters (for example 4 random words).</p>'; return; }
+  const apiKey = $("#apiKey").value.trim();
+  if (apiKey && !apiKey.startsWith("sk-")) { out.innerHTML = '<p class="warn">That does not look like a Claude API key (it starts with sk-ant-).</p>'; return; }
+  let app = await file.text();
+  if (!app.includes("/*SELIBOT_CONFIG*/")) { out.innerHTML = '<p class="warn">That is not the SeliBot app file. Choose <b>private\\app.html</b>.</p>'; return; }
+
+  btn.disabled = true; out.innerHTML = '<p class="muted">Encrypting… (a few seconds)</p>';
+  try {
+    const company = $("#company").value.trim() || "Our company";
+    const cfg = { company, techName: $("#techName").value.trim(), techPhone: $("#techPhone").value.trim(),
+                  apiKey, model: $("#model").value, webSearch: $("#webSearch").checked, locked: true,
+                  autoLockMin: Math.max(1, parseInt($("#autolock").value, 10) || 15) };
+    app = app.replace("/*SELIBOT_CONFIG*/", "window.SELIBOT_CONFIG = " + JSON.stringify(cfg).replace(/</g, "\\u003c") + ";");
+
+    // 1. one random content key encrypts the whole app
+    const cekRaw = crypto.getRandomValues(new Uint8Array(32));
+    const cek = await crypto.subtle.importKey("raw", cekRaw, "AES-GCM", false, ["encrypt"]);
+    const ivC = crypto.getRandomValues(new Uint8Array(12));
+    const cipher = await crypto.subtle.encrypt({ name: "AES-GCM", iv: ivC }, cek, enc.encode(app));
+
+    // 2. every person gets an access key that unlocks a copy of the content key
+    const entries = [], list = [];
+    const used = new Set();
+    for (const name of people) {
+      let id; do { id = randomGroup(4); } while (used.has(id)); used.add(id);
+      const key = ["SELI", id, randomGroup(4), randomGroup(4), randomGroup(4), randomGroup(4), randomGroup(4), randomGroup(4)].join("-");   // 24 secret letters = 120 bits
+      const salt = crypto.getRandomValues(new Uint8Array(16)), iv = crypto.getRandomValues(new Uint8Array(12));
+      const wrapped = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, await kekFrom(pass ? key + "|" + pass.normalize("NFC") : key, salt), cekRaw);   // BOTH are needed
+      entries.push({ id, salt: b64(salt), iv: b64(iv), wrapped: b64(wrapped) });
+      list.push({ name, key });
+    }
+    const data = { v: 2, iter: ITER, pass: !!pass, iv: b64(ivC), ct: b64(cipher), keys: entries };
+
+    // 3. the locked page
+    const locked = LOCKED_TEMPLATE.split("__COMPANY__").join(escHTML(company))
+                                  .replace("__DATA__", () => JSON.stringify(data));      // a function, so "$" in the data is never treated specially
+    download("index.html", locked, "text/html");
+    const made = new Date().toISOString().slice(0, 10);
+    const keysTxt = `SeliBot access keys for ${company} - made ${made}\nKEEP PRIVATE. Send each person ONLY their own key.\n${pass ? "These keys ALSO need the secret passphrase. The passphrase is NOT in this file - keep it only in your head.\n" : ""}\n` +
+                    list.map(p => `${p.name.padEnd(24)} ${p.key}`).join("\n") + "\n";
+    download("selibot-keys.txt", keysTxt, "text/plain");
+    out.innerHTML = `<div class="ok"><b>Done! ✅</b> Two files were downloaded:<br>
+      <b>index.html</b>: the locked SeliBot. Put it in your SeliBot folder (replace the old one) and upload to GitHub.<br>
+      <b>selibot-keys.txt</b>: the keys. Keep it private.<pre>${list.map(p => escHTML(p.name.padEnd(24) + " " + p.key)).join("\n")}</pre></div>`;
+  } catch (e) {
+    out.innerHTML = `<p class="warn">Something went wrong: ${escHTML(e.message || e)}</p>`;
+  } finally { btn.disabled = false; }
+});
+
+/* ------------------------------------------------------------------------------------------------
+   The locked page. All its code is inside one function, so it leaves nothing behind when the app opens.
+   ------------------------------------------------------------------------------------------------ */
+const LOCKED_TEMPLATE = `<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex"><title>SeliBot · __COMPANY__</title>
+<style>
+ body{margin:0;min-height:100vh;display:grid;place-items:center;background:#16202a;font:15px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;color:#16202a}
+ .box{background:#fff;border-radius:16px;padding:28px;width:min(400px,92vw);box-shadow:0 20px 60px rgba(0,0,0,.35)}
+ h1{font-size:22px;margin:0 0 2px}.muted{color:#5d6b78;font-size:14px;margin:0 0 16px}
+ input[type=password],input[type=text]{width:100%;box-sizing:border-box;padding:11px 12px;border:1px solid #cdd6de;border-radius:10px;font:16px monospace;text-transform:uppercase}
+ button{width:100%;margin-top:12px;padding:11px;border:0;border-radius:10px;background:#1d5fd1;color:#fff;font:inherit;font-weight:600;cursor:pointer}
+ button:disabled{opacity:.6;cursor:wait}.err{color:#c0392b;font-size:14px;min-height:20px;margin-top:8px}
+ label.r{display:flex;gap:6px;align-items:center;font-size:14px;color:#5d6b78;margin-top:10px}
+</style></head><body>
+<form class="box" id="f"><h1>🛠️ SeliBot</h1><p class="muted">IT helpdesk for <b>__COMPANY__</b>. Authorised access only.</p>
+<input id="k" type="password" autocomplete="off" placeholder="SELI-XXXX-XXXX-…" aria-label="Access key">
+<input id="p" type="password" autocomplete="off" placeholder="Secret passphrase" aria-label="Secret passphrase" style="margin-top:10px;text-transform:none;font-family:inherit;display:none">
+<label class="r"><input type="checkbox" id="rem"> Remember my key on this device</label>
+<button id="b">Unlock</button><div class="err" id="e" role="alert"></div></form>
+<script>
+(() => {
+  const DATA = __DATA__;
+  const enc = new TextEncoder(), dec = new TextDecoder();
+  const ub = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+  let fails = 0;
+  const P = document.getElementById("p");
+  if (DATA.pass) P.style.display = "";
+  async function open(key, pass) {
+    key = key.trim().toUpperCase().replace(/\\s+/g, "");
+    const id = key.split("-")[1] || "";
+    const entry = DATA.keys.find(x => x.id === id);
+    if (!entry) throw new Error("bad");
+    const base = await crypto.subtle.importKey("raw", enc.encode(DATA.pass ? key + "|" + String(pass || "").normalize("NFC") : key), "PBKDF2", false, ["deriveKey"]);
+    const kek = await crypto.subtle.deriveKey({ name: "PBKDF2", hash: "SHA-256", salt: ub(entry.salt), iterations: DATA.iter }, base, { name: "AES-GCM", length: 256 }, false, ["decrypt"]);
+    const cekRaw = await crypto.subtle.decrypt({ name: "AES-GCM", iv: ub(entry.iv) }, kek, ub(entry.wrapped));
+    const cek = await crypto.subtle.importKey("raw", cekRaw, "AES-GCM", false, ["decrypt"]);
+    return { key, html: dec.decode(await crypto.subtle.decrypt({ name: "AES-GCM", iv: ub(DATA.iv) }, cek, ub(DATA.ct))) };
+  }
+  function show(html) { document.open(); document.write(html); document.close(); }
+  const f = document.getElementById("f"), b = document.getElementById("b"), e = document.getElementById("e");
+  f.addEventListener("submit", async ev => {
+    ev.preventDefault(); b.disabled = true; e.textContent = "Checking…";
+    try {
+      const r = await open(document.getElementById("k").value, P.value);
+      try { if (document.getElementById("rem").checked) localStorage.setItem("selibot.access", r.key); } catch {}
+      show(r.html);
+    } catch {
+      fails++; e.textContent = DATA.pass ? "Wrong key or passphrase." : "That key does not work."; P.value = "";
+      await new Promise(res => setTimeout(res, Math.min(fails, 10) * 1000));   // slow down guessing
+      b.disabled = false;
+    }
+  });
+  let saved = null; try { saved = localStorage.getItem("selibot.access"); } catch {}
+  if (saved && DATA.pass) { document.getElementById("k").value = saved; document.getElementById("rem").checked = true; P.focus(); }   // the passphrase is never stored: always type it
+  else if (saved) open(saved).then(r => show(r.html)).catch(() => { try { localStorage.removeItem("selibot.access"); } catch {} });
+})();
+<\/script></body></html>`;
+})();
+</script>
+</body>
+</html>

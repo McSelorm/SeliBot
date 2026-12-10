@@ -1,0 +1,6 @@
+# NEVER upload these:
+# - the unlocked app (anyone could use SeliBot without a key)
+# - the access keys
+private/
+selibot-keys*.txt
+*keys*.txt
